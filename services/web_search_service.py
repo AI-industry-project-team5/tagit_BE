@@ -2,8 +2,10 @@ import os
 from functools import lru_cache
 from dotenv import load_dotenv
 import requests
+import logging
 
 load_dotenv()
+logger = logging.getLogger(__name__)
 
 MAX_MATCHES_PER_TYPE = 3
 
@@ -53,8 +55,10 @@ class SerpApiLensService:
         if not isinstance(data, dict):
             raise RuntimeError("Invalid SerpApi response")
 
-        if data.get("error"):
-            raise RuntimeError("SerpApi returned an error")
+        status = (data.get("search_metadata") or {}).get("status")
+
+        if status != "Success":
+            raise RuntimeError("SerpApi search failed")
 
         return data
 
@@ -154,12 +158,19 @@ def analyze_lens_matches(
         )
 
     except requests.Timeout:
+        logger.warning("SerpApi 요청 시간 초과")
         return _failed_result(
             "SEARCH",
             "EXTERNAL_API_TIMEOUT",
         )
 
-    except Exception:
+    except Exception as exc:
+        logger.error(
+            "SerpApi 검색 실패: %s, HTTP status=%s",
+            type(exc).__name__,
+            getattr(getattr(exc, "response", None), "status_code", None),
+        )
+
         return _failed_result(
             "SEARCH",
             "EXTERNAL_API_ERROR",
