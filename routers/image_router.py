@@ -64,9 +64,6 @@ def _complete(job_id, analysis, step, history):
     metadata['editStatus'] = edit_status
     metadata_status = metadata.get('metadataStatus')
 
-    metadata['editStatus'] = edit_status
-    metadata_status = metadata.get('metadataStatus')
-
     cropped_blob_name = None
 
     # 판단 보류 결과
@@ -286,7 +283,7 @@ async def create_analysis(background_tasks: BackgroundTasks, image: UploadFile |
         # 이미지 실제 형식, 손상 여부, 픽셀 제한 검사. 파일명과 MIME만 믿지 않음.
         def validate_and_encode():
             prepared = prepare_img_with_metadata(raw)
-            original, _ = prepared[0]
+            original = prepared[0]
             return prepared, encode_original(original)
         prepared, upright_jpeg = await run_in_threadpool(validate_and_encode)
     except ImageInputError as exc:

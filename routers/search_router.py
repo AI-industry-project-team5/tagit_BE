@@ -256,7 +256,7 @@ async def create_search(
             return error_response(413, "IMAGE_SIZE_EXCEEDED", "업로드 가능한 최대 용량을 초과했습니다.")
 
         def validate_and_encode():
-            original, _ = prepare_original(raw)
+            original = prepare_original(raw)
             return encode_original(original)
 
         upright_jpeg = await run_in_threadpool(validate_and_encode)
