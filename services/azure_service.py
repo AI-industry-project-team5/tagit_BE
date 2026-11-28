@@ -1,13 +1,19 @@
 import os
+import logging
+from functools import lru_cache
+from math import isfinite
+
 from dotenv import load_dotenv
 from azure.cognitiveservices.vision.customvision.prediction import CustomVisionPredictionClient
 from msrest.authentication import ApiKeyCredentials
 from azure.ai.vision.imageanalysis import ImageAnalysisClient
 from azure.core.credentials import AzureKeyCredential
 
-from .image_processor import prepare_img_with_metadata, crop_memo, encode_memo, low_quality
+from .image_processor import crop_memo, encode_memo, low_quality
 
 load_dotenv()
+
+logger = logging.getLogger(__name__)
 
 # 1. 메모 탐지 클래스 
 class AzureMemoDetector:
@@ -15,10 +21,10 @@ class AzureMemoDetector:
 
     def __init__(self):
         # .env에 정의된 메모 탐지(Object Detection) 전용 환경변수 로드
-        endpoint = os.getenv("AZURE_DETECTION_ENDPOINT")  
-        prediction_key = os.getenv("AZURE_DETECTION_KEY")  
-        self.project_id = os.getenv("AZURE_DETECTION_PROJECT_ID")  
-        self.published_name = os.getenv("AZURE_DETECTION_PUBLISHED_NAME")  
+        endpoint = os.getenv("AZURE_DETECTION_ENDPOINT")
+        prediction_key = os.getenv("AZURE_DETECTION_KEY")
+        self.project_id = os.getenv("AZURE_DETECTION_PROJECT_ID") 
+        self.published_name = os.getenv("AZURE_DETECTION_PUBLISHED_NAME")
 
         if not all([endpoint, prediction_key, self.project_id, self.published_name]):
             raise ValueError(
@@ -63,16 +69,37 @@ class AzureMemoDetector:
         best_pred = max(valid_predictions, key=lambda p: p.probability)
         box = best_pred.bounding_box
 
+        # 바운딩 박스 검증
+        left = float(box.left)
+        top = float(box.top)
+        width = float(box.width)
+        height = float(box.height)
+
+        if not all(isfinite(v) for v in (left, top, width, height)):
+            raise ValueError("메모 영역 좌표가 올바르지 않음")
+
+        if width <= 0 or height <= 0:
+            raise ValueError("메모 영역 크기가 올바르지 않음")
+
+        # 이미지 범위를 벗어난 좌표 보정
+        right = min(1.0, left + width)
+        bottom = min(1.0, top + height)
+        left = max(0.0, left)
+        top = max(0.0, top)
+
+        if right <= left or bottom <= top:
+            raise ValueError("메모 영역이 이미지 범위를 벗어남")
+
         bbox = {
-            "left": box.left,
-            "top": box.top,
-            "width": box.width,
-            "height": box.height,
+            "left": left,
+            "top": top,
+            "width": right - left,
+            "height": bottom - top
         }
 
         return bbox, best_pred.probability
         
-# 2. OCR 클래스 
+# 2. OCR 클래스
 class AzureOcrService:
     """Azure AI Vision Image Analysis 동기식 OCR 클래스"""
     
@@ -162,49 +189,83 @@ class AzureMemoClassifier:
         # fake 태그 미발견 시 분류 오류 발생
         raise RuntimeError("분류 모델에서 fake 태그를 찾을 수 없음")
 
-# 라우터에서 호출할 인스턴스
-memo_detector = AzureMemoDetector()
-ocr_service = AzureOcrService()
-memo_classifier = AzureMemoClassifier()
+# 기존 방식: OCR 환경변수에 문제 -> 모듈 전체의 초기화가 실패 -> 메모 탐지와 분류도 불가능
+@lru_cache(maxsize=1)
+def get_memo_detector():
+    return AzureMemoDetector()
+
+
+@lru_cache(maxsize=1)
+def get_ocr_service():
+    return AzureOcrService()
+
+
+@lru_cache(maxsize=1)
+def get_memo_classifier():
+    return AzureMemoClassifier()
 
 # 메모 분석 함수
-def analyze_memo(image_bytes: bytes, *, progress = None,min_photo_side = 160, min_memo_side = 32, min_edge_variance = 4.0) -> dict:
+def analyze_memo(prepared, *, progress=None, min_photo_side=160, min_memo_side=32, min_edge_variance=4.0) -> dict:
     if progress:
         progress("DETECTION")
-    original, detection_bytes, metadata = prepare_img_with_metadata(image_bytes)
-    result = {"riskLevel": "HOLD", "probability": None, "reason": "LOW_QUALITY",
-              "overlayImageUrl": None}
+
+    # 라우터에서 전처리한 이미지 및 메타데이터
+    original, detection_bytes, metadata = prepared
+
+    result = {"riskLevel": "HOLD", "probability": None, "reason": "LOW_QUALITY", "overlayImageUrl": None}
+
+    scores = {"detection": None, "classification": None, "pytorch": None}
+
     analysis = {"status": "COMPLETED", "metadata": metadata, "boundingBox": None,
-                "ocrText": None, "ocrStatus": "SKIPPED", "result": result}
-    
+                "ocrText": None, "ocrStatus": "SKIPPED", "probability": scores,
+                "croppedImageBytes": None, "result": result}
+
+    # 전체 사진 품질 검사
     if low_quality(original, min_photo_side, min_edge_variance):
         return analysis
-    box, _ = memo_detector.get_boundingbox(detection_bytes)
+
+    # 메모 탐지 및 탐지 신뢰도 저장
+    box, detection_probability = get_memo_detector().get_boundingbox(detection_bytes)
+    scores["detection"] = detection_probability
+
     if box is None:
         result["reason"] = "NO_MEMO"
         return analysis
+
+    # 메모 영역 크기 검사
     if min(box["width"] * original.width, box["height"] * original.height) < min_memo_side:
         return analysis
+
+    # 여백을 제외한 메모 영역 품질 검사
     if low_quality(crop_memo(original, box, padding=0), min_memo_side, min_edge_variance):
         return analysis
-    
+
     memo_bytes = encode_memo(crop_memo(original, box, padding=0.15))
-    
+
+    analysis["boundingBox"] = box
+    analysis["croppedImageBytes"] = memo_bytes
+
+    # OCR
     if progress:
         progress("OCR")
+
     try:
-        text = ocr_service.extract_text(memo_bytes).strip()
+        text = get_ocr_service().extract_text(memo_bytes).strip()
     except Exception:
+        logger.exception("메모 OCR 처리 실패")
         analysis["ocrStatus"] = "FAILED"
     else:
         analysis["ocrText"] = text or None
         analysis["ocrStatus"] = "COMPLETED" if text else "NO_TEXT"
 
+    # Custom Vision 분류
     if progress:
         progress("CLASSIFICATION")
-    probability = memo_classifier.classify_memo(memo_bytes)
+
+    probability = get_memo_classifier().classify_memo(memo_bytes)
+    scores["classification"] = probability
+
     risk = "HIGH" if probability >= 0.7 else "MEDIUM" if probability >= 0.4 else "LOW"
     result.update(riskLevel=risk, probability=probability, reason=None)
-    analysis["boundingBox"] = box
 
     return analysis

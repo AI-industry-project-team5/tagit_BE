@@ -9,7 +9,7 @@ from fastapi.responses import StreamingResponse
 from psycopg.types.json import Jsonb
 from starlette.concurrency import run_in_threadpool
 
-from services.image_processor import ImageInputError, prepare_img
+from services.image_processor import ImageInputError, prepare_img, prepare_original, encode_original
 from services.job_issuer import generate_job_id
 from services.web_search_service import analyze_lens_matches
 from .router_support import (
@@ -258,9 +258,7 @@ async def create_search(
 
         def validate_and_encode():
             original, _ = prepare_img(raw)
-            out = BytesIO()
-            original.save(out, "JPEG", quality=95)
-            return out.getvalue()
+            return encode_original(original)
 
         upright_jpeg = await run_in_threadpool(validate_and_encode)
     except ImageInputError as exc:

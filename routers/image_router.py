@@ -13,7 +13,7 @@ from azure.core.exceptions import AzureError, ServiceRequestError, ServiceRespon
 from msrest.exceptions import ClientRequestError, HttpOperationError
 from requests.exceptions import RequestException, Timeout
 
-from services.image_processor import ImageInputError, prepare_img
+from services.image_processor import ImageInputError, prepare_img, prepare_img_with_metadata, encode_original
 from services.job_issuer import generate_job_id
 from .router_support import (
     open_db, upload_original, delete_original, make_read_url, now_utc, iso_utc,
@@ -33,25 +33,24 @@ MESSAGES = {
 
 def _create_job(job_id, blob_name):
     with open_db() as db:
-        db.execute('''INSERT INTO analysis_jobs
-            (job_id, status, original_blob_name, edit_status, ocr_status, analysis_detail)
-            VALUES (%s, 'IN_PROGRESS', %s, 'UNKNOWN', 'SKIPPED', %s)''',
+        db.execute('''INSERT INTO analysis_jobs (job_id, status, current_step, original_blob_name, edit_status, ocr_status, analysis_detail)
+            VALUES (%s, 'IN_PROGRESS', 'DETECTION', %s, 'UNKNOWN', 'SKIPPED', %s)''',
             (job_id, blob_name, Jsonb({'step': 'DETECTION', 'progress': ['DETECTION']})))
 
 
 def _get_job(job_id):
     with open_db() as db:
-        return db.execute('''SELECT job_id, status, completed_at, original_blob_name,
-            heatmap_blob_name, edit_status, risk_level, probability, reason,
-            ocr_status, analysis_detail FROM analysis_jobs WHERE job_id = %s''',
+        return db.execute('''SELECT job_id, status, current_step, completed_at, original_blob_name,
+            cropped_blob_name, heatmap_blob_name, edit_status, risk_level, probability, reason,
+            ocr_status, metadata_status, analysis_detail, error_message
+            FROM analysis_jobs WHERE job_id = %s''',
             (job_id,)).fetchone()
 
 
 def _progress(job_id, step, history):
     with open_db() as db:
-        db.execute('''UPDATE analysis_jobs SET analysis_detail = %s
-            WHERE job_id = %s AND status = 'IN_PROGRESS' ''',
-            (Jsonb({'step': step, 'progress': history}), job_id))
+        db.execute('''UPDATE analysis_jobs SET current_step = %s, analysis_detail = %s
+            WHERE job_id = %s AND status = 'IN_PROGRESS' ''', (step, Jsonb({'step': step, 'progress': history}), job_id))
 
 
 def _complete(job_id, analysis, step, history):
@@ -59,8 +58,16 @@ def _complete(job_id, analysis, step, history):
     risk = result['riskLevel']
     probability = result['probability']
     reason = result['reason']
+
     metadata = dict(analysis['metadata'])
-    metadata['editStatus'] = normalize_edit(metadata.get('editStatus'))
+    raw_edit_status = metadata.get('editStatus')
+
+    metadata = dict(analysis['metadata'])
+    raw_edit_status = metadata.get('editStatus')
+    edit_status = 'NO_METADATA' if raw_edit_status == 'NO_METADATA' else normalize_edit(raw_edit_status)
+    metadata['editStatus'] = edit_status
+    metadata_status = metadata.get('metadataStatus')
+
     if risk == 'HOLD':
         if reason not in ('NO_MEMO', 'LOW_QUALITY'):
             raise ValueError('Invalid HOLD reason')
@@ -72,30 +79,43 @@ def _complete(job_id, analysis, step, history):
         if not isfinite(probability) or not 0 <= probability <= 1:
             raise ValueError('Invalid probability')
         reason = None
-        box, text, ocr_status = analysis['boundingBox'], analysis['ocrText'], analysis['ocrStatus']
-        if not isinstance(box, dict) or any(not isfinite(float(box[k])) or not 0 <= float(box[k]) <= 1 for k in ('left', 'top', 'width', 'height')):
-            raise ValueError('Invalid bounding box')
+        box = analysis['boundingBox']
+        text = analysis['ocrText']
+        ocr_status = analysis['ocrStatus']
+
         if ocr_status not in ('COMPLETED', 'NO_TEXT', 'FAILED'):
             raise ValueError('Invalid OCR status')
+
+        model_scores = analysis.get('probability') or {}
+
+        scores = {
+        'detection': model_scores.get('detection'),
+        'classification': model_scores.get('classification', probability),
+        'pytorch': model_scores.get('pytorch')
+        }
+
+        for key, value in scores.items():
+            if value is not None:
+                value = float(value)
+                if not isfinite(value) or not 0 <= value <= 1:
+                    raise ValueError(f'Invalid {key} probability')
+                scores[key] = value
+
     # A 경로만 구현된 현재 버전. B 점수와 히트맵은 미구현 상태 그대로 저장.
-    detail = {'step': step, 'progress': history, 'metadata': metadata,
-              'boundingBox': box, 'ocr_text': text, 'ocrText': text,
-              'customVision': probability, 'pytorch': None}
+    detail = {'step': step, 'progress': history, 'metadata': metadata, 'boundingBox': box, 'ocr_text': text, 'ocrText': text, 'probability': scores}
     with open_db() as db:
-        db.execute('''UPDATE analysis_jobs SET status = 'COMPLETED', completed_at = %s,
+        db.execute('''UPDATE analysis_jobs SET status = 'COMPLETED', current_step = %s, completed_at = %s,
             edit_status = %s, risk_level = %s, probability = %s, reason = %s,
-            ocr_status = %s, analysis_detail = %s
+            ocr_status = %s, metadata_status = %s, analysis_detail = %s, error_message = NULL
             WHERE job_id = %s AND status = 'IN_PROGRESS' ''',
-            (now_utc(), metadata['editStatus'], risk, probability, reason,
-             ocr_status, Jsonb(detail), job_id))
+            (step, now_utc(), edit_status, risk, probability, reason, ocr_status, metadata_status, Jsonb(detail), job_id))
 
 
 def _fail(job_id, step, history, code, message):
     with open_db() as db:
-        db.execute('''UPDATE analysis_jobs SET status = 'FAILED', completed_at = %s,
-            analysis_detail = %s WHERE job_id = %s AND status = 'IN_PROGRESS' ''',
-            (now_utc(), Jsonb({'step': step, 'progress': history,
-                              'error_code': code, 'message': message}), job_id))
+        db.execute('''UPDATE analysis_jobs SET status = 'FAILED', current_step = %s, completed_at = %s, error_message = %s, analysis_detail = %s
+            WHERE job_id = %s AND status = 'IN_PROGRESS' ''',
+            (step(), now_utc(), message, Jsonb({'step': step, 'progress': history,'error_code': code, 'message': message}), job_id))
 
 
 def _analysis_error(exc):
@@ -109,7 +129,7 @@ def _analysis_error(exc):
     return 'INTERNAL_SERVER_ERROR', '서버 내부 오류가 발생했습니다.'
 
 
-def _run_analysis(job_id, raw):
+def _run_analysis(job_id, prepared):
     step, history = 'DETECTION', ['DETECTION']
 
     def progress(next_step):
@@ -124,7 +144,7 @@ def _run_analysis(job_id, raw):
     try:
         # import 시 Azure 클라이언트 초기화가 일어나는 기존 서비스 구조 유지.
         from services.azure_service import analyze_memo
-        analysis = analyze_memo(raw, progress=progress)
+        analysis = analyze_memo(prepared, progress=progress)
         _complete(job_id, analysis, step, history)
     except Exception as exc:
         logger.exception('Analysis failed: %s', job_id)
@@ -139,14 +159,17 @@ def _response(job):
     detail = job['analysis_detail'] or {}
     step = detail.get('step', 'DETECTION')
     status = job['status']
+
     if status == 'FAILED':
         return {'success': False, 'step': step, 'status': 'FAILED',
-                'message': detail.get('message', '서버 내부 오류가 발생했습니다.'),
+                'message': (detail.get('message') or job.get('error_message') or '서버 내부 오류가 발생했습니다.'),
                 'error_code': detail.get('error_code', 'INTERNAL_SERVER_ERROR')}
+    
     if status == 'IN_PROGRESS':
         return {'success': True, 'step': step, 'status': status, 'message': MESSAGES[step]}
     if status != 'COMPLETED':
         raise ValueError('Unexpected job status')
+    
     metadata = detail.get('metadata') or {}
     risk = job['risk_level']
     hold = risk == 'HOLD'
@@ -180,11 +203,10 @@ async def create_analysis(background_tasks: BackgroundTasks, image: UploadFile |
             return error_response(413, 'IMAGE_SIZE_EXCEEDED', '업로드 가능한 최대 용량을 초과했습니다.')
         # 이미지 실제 형식, 손상 여부, 픽셀 제한 검사. 파일명과 MIME만 믿지 않음.
         def validate_and_encode():
+            prepared = prepare_img_with_metadata(raw)
             original, _ = prepare_img(raw)
-            out = BytesIO()
-            original.save(out, 'JPEG', quality=95)
-            return out.getvalue()
-        upright_jpeg = await run_in_threadpool(validate_and_encode)
+            return prepared, encode_original(original)
+        prepared, upright_jpeg = await run_in_threadpool(validate_and_encode)
     except ImageInputError as exc:
         code = 'IMAGE_SIZE_EXCEEDED' if exc.status_code == 413 else exc.code
         return error_response(exc.status_code, code, str(exc))
@@ -212,7 +234,7 @@ async def create_analysis(background_tasks: BackgroundTasks, image: UploadFile |
         return internal_error()
 
     # SSE 구독 여부와 무관하게 작업 시작. 원본 업로드 바이트는 EXIF 추출에 사용.
-    background_tasks.add_task(_run_analysis, job_id, raw)
+    background_tasks.add_task(_run_analysis, job_id, prepared)
     return {'success': True, 'message': '이미지 분석 작업이 등록되었습니다.', 'jobId': str(job_id)}
 
 
@@ -240,7 +262,7 @@ async def stream_analysis(jobId: str, request: Request):
                            'error_code': 'DATA_NOT_FOUND', 'message': '해당 데이터를 찾을 수 없습니다.'})
                     return
                 detail = job['analysis_detail'] or {}
-                step = detail.get('step', step)
+                step = job.get('current_step') or detail.get('step') or step
                 for item in detail.get('progress', [step]):
                     if item in MESSAGES and item not in sent:
                         sent.add(item)

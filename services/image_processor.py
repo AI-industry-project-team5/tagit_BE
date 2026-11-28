@@ -74,7 +74,8 @@ def extract_metadata(uploaded: Image.Image) -> dict:
     editor = next((p for p in programs if any(name in p.casefold() for name in editors)), None)
 
     # 편집 기록 상태 결정
-    status = "UNKNOWN"
+    has_metadata = bool(has_metadata or exif or xmp)
+
     if editor:
         status = "EDITED"
     elif device or captured:
@@ -85,15 +86,14 @@ def extract_metadata(uploaded: Image.Image) -> dict:
         status = "UNKNOWN"
 
     return {"device": device or None, "capturedAt": captured or None,
-            "software": editor or next(iter(programs), None), "editStatus": status}
+            "software": editor or next(iter(programs), None), "editStatus": status, "metadataStatus": "EXISTS" if has_metadata else "NONE"}
 
-
-def _prepare(data: bytes, max_side: int, include_metadata: bool):
+def _prepare(data: bytes, max_side: int | None, include_metadata: bool):
     if not data:
         raise ImageInputError("EMPTY_FILE", 400, "이미지가 비어 있음")
     if len(data) > 10_000_000:
         raise ImageInputError("IMAGE_SIZE_EXCEEDED", 413, "사진 용량이 10MB를 초과함")
-    if max_side <= 0:
+    if max_side is not None and max_side <= 0:
         raise ValueError("이미지 크기는 1픽셀 이상이어야 함")
     if not data.startswith((b"\xff\xd8", b"\x89PNG\r\n\x1a\n")):
         raise ImageInputError("INVALID_IMAGE_EXTENSION", 415, "JPG 또는 PNG 사진만 지원함")
@@ -102,9 +102,17 @@ def _prepare(data: bytes, max_side: int, include_metadata: bool):
         with Image.open(BytesIO(data), formats=["JPEG", "PNG"]) as uploaded:
             if uploaded.width * uploaded.height > 25_000_000:
                 raise ImageInputError("TOO_MANY_PIXELS", 413, "사진 크기가 너무 큼")
+            
             uploaded.load()
             metadata = extract_metadata(uploaded) if include_metadata else None
-            upright = ImageOps.exif_transpose(uploaded).convert("RGBA")
+            upright = ImageOps.exif_transpose(uploaded)
+            if "A" in upright.getbands() or "transparency" in upright.info:
+                rgba = upright.convert("RGBA")
+                original = Image.new("RGB", rgba.size, "white")
+                original.paste(rgba, mask=rgba.getchannel("A"))
+            else:
+                original = upright.convert("RGB")
+            original.info.clear()
     except ImageInputError:
         raise
     except Image.DecompressionBombError as exc:
@@ -112,13 +120,13 @@ def _prepare(data: bytes, max_side: int, include_metadata: bool):
     except (OSError, SyntaxError, ValueError) as exc:
         raise ImageInputError("DAMAGED_IMAGE", 400, "사진을 읽을 수 없음") from exc
 
-    original = Image.new("RGB", upright.size, "white")
-    original.paste(upright, mask=upright.getchannel("A"))
+    if max_side is None:
+        return original, None, metadata
+
     detection = original.copy()
     detection.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
-    buffer = BytesIO()
-    detection.save(buffer, "JPEG", quality=95)
-    return original, buffer.getvalue(), metadata
+
+    return original, encode_original(detection), metadata
 
 
 def prepare_img(data: bytes, max_side: int = 1280) -> tuple[Image.Image, bytes]:
@@ -129,6 +137,9 @@ def prepare_img(data: bytes, max_side: int = 1280) -> tuple[Image.Image, bytes]:
 def prepare_img_with_metadata(data: bytes, max_side: int = 1280) -> tuple[Image.Image, bytes, dict]:
     return _prepare(data, max_side, True)
 
+def prepare_original(data: bytes) -> Image.Image:
+    original, _, _ = _prepare(data, None, False)
+    return original
 
 # OCR 및 분류용 메모 영역 추출
 def crop_memo(original: Image.Image, bounding_box: dict[str, float], padding: float = 0.15) -> Image.Image:
@@ -136,9 +147,6 @@ def crop_memo(original: Image.Image, bounding_box: dict[str, float], padding: fl
     top = bounding_box["top"]
     width = bounding_box["width"]
     height = bounding_box["height"]
-
-    if not (0 <= left < 1 and 0 <= top < 1 and 0 < width <= 1 and 0 < height <= 1):
-        raise ValueError("메모 영역 좌표가 올바르지 않음")
 
     image_width, image_height = original.size
     x1 = round(left * image_width)
@@ -156,6 +164,12 @@ def crop_memo(original: Image.Image, bounding_box: dict[str, float], padding: fl
     dy = round((y2 - y1) * padding)
     return original.crop((max(0, x1 - dx), max(0, y1 - dy),
                           min(image_width, x2 + dx), min(image_height, y2 + dy)))
+
+# 원본 및 탐지 이미지 JPEG 인코딩
+def encode_original(image: Image.Image) -> bytes:
+    buffer = BytesIO()
+    image.save(buffer, format="JPEG", quality=95)
+    return buffer.getvalue()
 
 # Azure 전송용으로 변환
 def encode_memo(image: Image.Image) -> bytes:
