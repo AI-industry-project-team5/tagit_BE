@@ -13,7 +13,7 @@ from azure.core.exceptions import AzureError, ServiceRequestError, ServiceRespon
 from msrest.exceptions import ClientRequestError, HttpOperationError
 from requests.exceptions import RequestException, Timeout
 
-from services.image_processor import ImageInputError, prepare_img, prepare_img_with_metadata, encode_original
+from services.image_processor import ImageInputError, prepare_img_with_metadata, encode_original
 from services.job_issuer import generate_job_id
 from .router_support import (
     open_db, upload_original, delete_original, make_read_url, now_utc, iso_utc,
@@ -60,24 +60,38 @@ def _complete(job_id, analysis, step, history):
     reason = result['reason']
 
     metadata = dict(analysis['metadata'])
-    raw_edit_status = metadata.get('editStatus')
-
-    metadata = dict(analysis['metadata'])
-    raw_edit_status = metadata.get('editStatus')
-    edit_status = 'NO_METADATA' if raw_edit_status == 'NO_METADATA' else normalize_edit(raw_edit_status)
+    edit_status = normalize_edit(metadata.get('editStatus'))
     metadata['editStatus'] = edit_status
     metadata_status = metadata.get('metadataStatus')
 
+    metadata['editStatus'] = edit_status
+    metadata_status = metadata.get('metadataStatus')
+
+    cropped_blob_name = None
+
+    # 판단 보류 결과
     if risk == 'HOLD':
         if reason not in ('NO_MEMO', 'LOW_QUALITY'):
             raise ValueError('Invalid HOLD reason')
-        probability, box, text, ocr_status = None, None, None, 'SKIPPED'
+
+        probability = None
+        box = None
+        text = None
+        ocr_status = 'SKIPPED'
+
+    # 일반 판별 결과
     else:
-        if risk not in ('LOW', 'MEDIUM', 'HIGH') or probability is None:
+        if risk not in ('LOW', 'MEDIUM', 'HIGH'):
             raise ValueError('Invalid classification result')
+
+        if probability is None:
+            raise ValueError('Invalid probability')
+
         probability = float(probability)
+
         if not isfinite(probability) or not 0 <= probability <= 1:
             raise ValueError('Invalid probability')
+
         reason = None
         box = analysis['boundingBox']
         text = analysis['ocrText']
@@ -86,36 +100,102 @@ def _complete(job_id, analysis, step, history):
         if ocr_status not in ('COMPLETED', 'NO_TEXT', 'FAILED'):
             raise ValueError('Invalid OCR status')
 
-        model_scores = analysis.get('probability') or {}
+    # 모델별 점수 저장
+    # HOLD 상태에서도 실행
+    model_scores = analysis.get('probability') or {}
 
-        scores = {
+    scores = {
         'detection': model_scores.get('detection'),
-        'classification': model_scores.get('classification', probability),
-        'pytorch': model_scores.get('pytorch')
-        }
+        'classification': model_scores.get(
+            'classification', probability
+        ),
+        'pytorch': model_scores.get('pytorch'),
+    }
 
-        for key, value in scores.items():
-            if value is not None:
-                value = float(value)
-                if not isfinite(value) or not 0 <= value <= 1:
-                    raise ValueError(f'Invalid {key} probability')
-                scores[key] = value
+    for key, value in scores.items():
+        if value is not None:
+            value = float(value)
 
-    # A 경로만 구현된 현재 버전. B 점수와 히트맵은 미구현 상태 그대로 저장.
-    detail = {'step': step, 'progress': history, 'metadata': metadata, 'boundingBox': box, 'ocr_text': text, 'ocrText': text, 'probability': scores}
-    with open_db() as db:
-        db.execute('''UPDATE analysis_jobs SET status = 'COMPLETED', current_step = %s, completed_at = %s,
-            edit_status = %s, risk_level = %s, probability = %s, reason = %s,
-            ocr_status = %s, metadata_status = %s, analysis_detail = %s, error_message = NULL
-            WHERE job_id = %s AND status = 'IN_PROGRESS' ''',
-            (step, now_utc(), edit_status, risk, probability, reason, ocr_status, metadata_status, Jsonb(detail), job_id))
+            if not isfinite(value) or not 0 <= value <= 1:
+                raise ValueError(f'Invalid {key} probability')
 
+            scores[key] = value
+
+    # 크롭 이미지 Blob Storage 저장
+    cropped_bytes = analysis.get('croppedImageBytes')
+
+    if risk != 'HOLD' and cropped_bytes:
+        cropped_blob_name = f'analyze/{job_id}/cropped.png'
+
+        upload_original(
+            cropped_blob_name,
+            cropped_bytes,
+            content_type="image/png",
+        )
+
+    # 관리자 상세 조회용 JSONB
+    detail = {
+        'step': step,
+        'progress': history,
+        'metadata': metadata,
+        'boundingBox': box,
+        'ocr_text': text,
+        'probability': scores,
+    }
+
+    # 분석 완료 및 DB 저장
+    try:
+        with open_db() as db:
+            db.execute(
+                '''
+                UPDATE analysis_jobs
+                SET status = 'COMPLETED',
+                    current_step = %s,
+                    completed_at = %s,
+                    edit_status = %s,
+                    risk_level = %s,
+                    probability = %s,
+                    reason = %s,
+                    ocr_status = %s,
+                    metadata_status = %s,
+                    analysis_detail = %s,
+                    cropped_blob_name = %s,
+                    error_message = NULL
+                WHERE job_id = %s
+                  AND status = 'IN_PROGRESS'
+                ''',
+                (
+                    step,
+                    now_utc(),
+                    edit_status,
+                    risk,
+                    probability,
+                    reason,
+                    ocr_status,
+                    metadata_status,
+                    Jsonb(detail),
+                    cropped_blob_name,
+                    job_id,
+                ),
+            )
+
+    except Exception:
+        # DB 저장 실패 시 방금 업로드한 크롭 이미지 정리
+        if cropped_blob_name:
+            try:
+                delete_original(cropped_blob_name)
+            except Exception:
+                logger.exception(
+                    'Cropped blob cleanup failed: %s',
+                    job_id,
+                )
+        raise
 
 def _fail(job_id, step, history, code, message):
     with open_db() as db:
         db.execute('''UPDATE analysis_jobs SET status = 'FAILED', current_step = %s, completed_at = %s, error_message = %s, analysis_detail = %s
             WHERE job_id = %s AND status = 'IN_PROGRESS' ''',
-            (step(), now_utc(), message, Jsonb({'step': step, 'progress': history,'error_code': code, 'message': message}), job_id))
+            (step, now_utc(), message, Jsonb({'step': step, 'progress': history,'error_code': code, 'message': message}), job_id))
 
 
 def _analysis_error(exc):
@@ -142,7 +222,7 @@ def _run_analysis(job_id, prepared):
         _progress(job_id, step, history)
 
     try:
-        # import 시 Azure 클라이언트 초기화가 일어나는 기존 서비스 구조 유지.
+        # Azure 분석 서비스 호출 및 클라이언트 지연 초기화
         from services.azure_service import analyze_memo
         analysis = analyze_memo(prepared, progress=progress)
         _complete(job_id, analysis, step, history)
@@ -178,7 +258,9 @@ def _response(job):
     return {'success': True, 'step': step, 'status': status, 'message': message, 'data': {
         'completedAt': iso_utc(job['completed_at']),
         'originalImageUrl': make_read_url(job['original_blob_name']),
-        'metadata': {'device': metadata.get('device'), 'capturedAt': metadata.get('capturedAt'),
+        'metadata': {'device': metadata.get('device'),
+                     'capturedAt': metadata.get('capturedAt'),
+                     'software': metadata.get('software'),
                      'editStatus': normalize_edit(job['edit_status'])},
         'boundingBox': None if hold else detail.get('boundingBox'),
         'ocrText': None if hold else detail.get('ocr_text', detail.get('ocrText')),
@@ -204,7 +286,7 @@ async def create_analysis(background_tasks: BackgroundTasks, image: UploadFile |
         # 이미지 실제 형식, 손상 여부, 픽셀 제한 검사. 파일명과 MIME만 믿지 않음.
         def validate_and_encode():
             prepared = prepare_img_with_metadata(raw)
-            original, _ = prepare_img(raw)
+            original, _ = prepared[0]
             return prepared, encode_original(original)
         prepared, upright_jpeg = await run_in_threadpool(validate_and_encode)
     except ImageInputError as exc:
@@ -233,7 +315,7 @@ async def create_analysis(background_tasks: BackgroundTasks, image: UploadFile |
         logger.exception('Job creation failed')
         return internal_error()
 
-    # SSE 구독 여부와 무관하게 작업 시작. 원본 업로드 바이트는 EXIF 추출에 사용.
+    # SSE 구독 여부와 무관하게 전처리된 이미지로 분석 작업 시작
     background_tasks.add_task(_run_analysis, job_id, prepared)
     return {'success': True, 'message': '이미지 분석 작업이 등록되었습니다.', 'jobId': str(job_id)}
 

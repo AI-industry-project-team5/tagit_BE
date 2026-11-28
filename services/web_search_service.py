@@ -1,4 +1,5 @@
 import os
+from functools import lru_cache
 from dotenv import load_dotenv
 import requests
 
@@ -40,13 +41,22 @@ class SerpApiLensService:
             "api_key": self.api_key,
             "hl": hl,
             "gl": gl,
+            "type": search_type,
         }
 
         response = requests.get(
             self.SEARCH_ENDPOINT, params=params, timeout=self.timeout
         )
         response.raise_for_status()
-        return response.json()
+        data = response.json()
+
+        if not isinstance(data, dict):
+            raise RuntimeError("Invalid SerpApi response")
+
+        if data.get("error"):
+            raise RuntimeError("SerpApi returned an error")
+
+        return data
 
     @staticmethod
     def _normalize_matches(
@@ -73,7 +83,10 @@ class SerpApiLensService:
         return normalized
 
 # 라우터 or 서비스에서 호출할 인스턴스
-lens_service = SerpApiLensService()
+# 실제 이미지 검색 시에만 SerpAPI 객체 초기화
+@lru_cache(maxsize=1)
+def get_lens_service():
+    return SerpApiLensService()
 
 # 실패 시 반환할 기본 매칭 결과 딕셔너리 생성 함수
 def _failed_result(stage: str, error: str) -> dict:
@@ -122,25 +135,48 @@ def analyze_lens_matches(
         progress("SEARCH")
 
     try:
-        raw_data = lens_service.search_lens_data(
+        lens_service = get_lens_service()
+
+        # 동일 이미지 검색
+        exact_data = lens_service.search_lens_data(
             sas_url=sas_url.strip(),
             hl=hl,
             gl=gl,
+            search_type="exact_matches",
         )
-    except requests.Timeout:
-        return _failed_result("SEARCH", "EXTERNAL_API_TIMEOUT")
-    except Exception:
-        return _failed_result("SEARCH", "EXTERNAL_API_ERROR")
 
-    # [3단계: SELECTION] exactMatches / visualMatches 각 최대 limit개 선별 및 집계
+        # 유사 이미지 검색
+        visual_data = lens_service.search_lens_data(
+            sas_url=sas_url.strip(),
+            hl=hl,
+            gl=gl,
+            search_type="visual_matches",
+        )
+
+    except requests.Timeout:
+        return _failed_result(
+            "SEARCH",
+            "EXTERNAL_API_TIMEOUT",
+        )
+
+    except Exception:
+        return _failed_result(
+            "SEARCH",
+            "EXTERNAL_API_ERROR",
+        )
+
+    # [3단계: SELECTION] 검색 결과 정리
     if progress:
         progress("SELECTION")
 
     exact_matches = lens_service._normalize_matches(
-        raw_data.get("exact_matches"), limit=limit
+        exact_data.get("exact_matches"),
+        limit=limit,
     )
+
     visual_matches = lens_service._normalize_matches(
-        raw_data.get("visual_matches"), limit=limit
+        visual_data.get("visual_matches"),
+        limit=limit,
     )
 
     return {
@@ -148,5 +184,5 @@ def analyze_lens_matches(
         "exactMatchesCount": len(exact_matches),
         "visualMatchesCount": len(visual_matches),
         "exactMatches": exact_matches,
-        "visualMatches": visual_matches
+        "visualMatches": visual_matches,
     }

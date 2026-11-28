@@ -75,7 +75,7 @@ def create_analysis_share(job_id: UUID, db: Connection, frontend_url: str) -> di
 
 
 # 공유된 분석 결과 조회
-def get_share(job_id: UUID, db: Connection, make_read_url: Callable[[str], str],) -> dict:
+def get_share(job_id: UUID, db: Connection, make_read_url: Callable,) -> dict:
     with db.transaction(), db.cursor(row_factory=dict_row) as cursor:
         cursor.execute(
             """
@@ -102,18 +102,21 @@ def get_share(job_id: UUID, db: Connection, make_read_url: Callable[[str], str],
     if job is None:
         raise ShareError(404, "DATA_NOT_FOUND", "공유 링크를 찾을 수 없습니다.")
 
-    # URL 발급 전 공유 링크 만료 검사
-    _check_expiry(job["share_expires_at"])
+    # 공유 링크 만료 검사
+    expires_at = job["share_expires_at"]
+    _check_expiry(expires_at)
 
-    # 읽기 전용 SAS URL 발급
-    original_url = make_read_url(job["original_blob_name"])
+    # 공유 링크 만료 시각을 넘지 않는 SAS URL 발급
+    original_url = make_read_url(job["original_blob_name"], expires_at=expires_at,)
+
     overlay_url = None
-    if job["heatmap_blob_name"]:
-        overlay_url = make_read_url(job["heatmap_blob_name"])
 
-    # JSONB에서 촬영 정보와 OCR 결과 추출
-    detail = job["analysis_detail"] or {}
-    metadata = detail.get("metadata") or {}
+    if job["heatmap_blob_name"]:
+        overlay_url = make_read_url(job["heatmap_blob_name"], expires_at=expires_at,)
+
+        # JSONB에서 촬영 정보와 OCR 결과 추출
+        detail = job["analysis_detail"] or {}
+        metadata = detail.get("metadata") or {}
 
     # 편집 상태 - EDITED, NOT_EDITED, UNKNOWN, NO_METADATA
     # UNKNOWN은 편집 여부를 알 수 없는 경우, NO_METADATA는 메타데이터가 없는 경우
@@ -143,7 +146,7 @@ def get_share(job_id: UUID, db: Connection, make_read_url: Callable[[str], str],
 
             "boundingBox": detail.get("boundingBox"),
 
-            "ocrText": detail.get("ocr_text"),
+            "ocrText": detail.get("ocr_text", detail.get("ocrText")),
             "ocrStatus": job["ocr_status"],
             
             "result": {
@@ -188,13 +191,13 @@ def get_search_share(job_id: UUID, db: Connection, make_read_url: Callable) -> d
         raise ShareError(404, "DATA_NOT_FOUND", "공유 링크를 찾을 수 없습니다.")
     expires_at = row["share_expires_at"]
     _check_expiry(expires_at)
-    result = row["search_result"]
+    result = row["search_result"] or {}
     data = result.get("data", result)
     return {"success": True, "data": {
         "completedAt": row["completed_at"].astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "imageUrl": make_read_url(row["original_blob_name"], expires_at=expires_at),
         "exactMatchesCount": row["exact_images_count"],
         "visualMatchesCount": row["similar_images_count"],
-        "exactMatches": data["exactImages"],
-        "visualMatches": data["similarImages"],
+        "exactMatches": data["exactImages"] or [],
+        "visualMatches": data["similarImages"] or [],
     }}

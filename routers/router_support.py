@@ -31,8 +31,12 @@ def iso_utc(value: datetime) -> str:
 def normalize_edit(value: str | None) -> str:
     status = (value or "").strip().upper()
     return {
-        "EDITED": "EDITED", "EDIT_RECORD_FOUND": "EDITED",
-        "NOT_EDITED": "NOT_EDITED", "NO_EDIT_RECORD_FOUND": "NOT_EDITED",
+        "EDITED": "EDITED",
+        "EDIT_RECORD_FOUND": "EDITED",
+        "NOT_EDITED": "NOT_EDITED",
+        "NO_EDIT_RECORD_FOUND": "NOT_EDITED",
+        "UNKNOWN": "UNKNOWN",
+        "NO_METADATA": "NO_METADATA",
     }.get(status, "UNKNOWN")
 
 
@@ -84,10 +88,10 @@ def _storage():
     return service.get_container_client(required_env("AZURE_STORAGE_CONTAINER_NAME")), key
 
 
-def upload_original(blob_name: str, data: bytes) -> None:
+def upload_original(blob_name: str, data: bytes, content_type: str = "image/jpeg",) -> None:
     container, _ = _storage()
     container.get_blob_client(blob_name).upload_blob(
-        data, overwrite=False, content_settings=ContentSettings(content_type="image/jpeg"),
+        data, overwrite=False, content_settings=ContentSettings(content_type=content_type),
     )
 
 

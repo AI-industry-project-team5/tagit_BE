@@ -9,7 +9,7 @@ from fastapi.responses import StreamingResponse
 from psycopg.types.json import Jsonb
 from starlette.concurrency import run_in_threadpool
 
-from services.image_processor import ImageInputError, prepare_img, prepare_original, encode_original
+from services.image_processor import ImageInputError, prepare_original, encode_original
 from services.job_issuer import generate_job_id
 from services.web_search_service import analyze_lens_matches
 from .router_support import (
@@ -167,7 +167,6 @@ def _run_search(job_id: UUID, blob_name: str):
             return
 
         _complete(job_id, result, "SELECTION")
-
     except TimeoutError:
         logger.exception("Search timed out: %s", job_id)
         _fail(job_id, current_step, "EXTERNAL_API_TIMEOUT", ERROR_MESSAGES["EXTERNAL_API_TIMEOUT"])
@@ -257,7 +256,7 @@ async def create_search(
             return error_response(413, "IMAGE_SIZE_EXCEEDED", "업로드 가능한 최대 용량을 초과했습니다.")
 
         def validate_and_encode():
-            original, _ = prepare_img(raw)
+            original, _ = prepare_original(raw)
             return encode_original(original)
 
         upright_jpeg = await run_in_threadpool(validate_and_encode)
@@ -332,7 +331,7 @@ async def stream_search(jobId: str, request: Request):
                 step = job["current_step"] or step
 
                 # current_step 기준으로 이전 단계~현재 단계 중 아직 보내지 않은 단계를 전송
-                if step in MESSAGES and job["status"] == "IN_PROGRESS":
+                if step in MESSAGES:
                     target_idx = STEPS.index(step)
                     start_idx = STEPS.index(last_sent_step) + 1 if last_sent_step in STEPS else 0
                     for idx in range(start_idx, target_idx + 1):

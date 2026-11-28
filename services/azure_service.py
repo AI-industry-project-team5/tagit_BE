@@ -144,9 +144,7 @@ class AzureOcrService:
         # 추출된 줄 바꿈 단위의 텍스트들을 하나의 문자열로 결합하여 반환
         return "\n".join(extracted_text_lines)
 
-# 3. 메모 분류 클래스 
-
-# CV에서 fake 태그 맞는지 확인 필요!!!!!!!!!
+# 3. 메모 분류 클래스
 class AzureMemoClassifier:
     """Azure Custom Vision Image Classification을 사용하여 메모 이미지의 real/fake 여부를 판별하는 클래스"""
     def __init__(self):
@@ -156,9 +154,7 @@ class AzureMemoClassifier:
         self.published_name = os.getenv("AZURE_CLASSIFY_PUBLISHED_NAME")
 
         if not all([endpoint, prediction_key, self.project_id, self.published_name]):
-            raise ValueError(
-                "Azure 메모 분류 환경변수(AZURE_CLASSIFY_*)가 누락되었습니다. .env 파일을 확인해주세요."
-            )
+            raise ValueError("Azure 메모 분류 환경변수(AZURE_CLASSIFY_*)가 누락되었습니다. .env 파일을 확인해주세요.")
 
         # Custom Vision 분류 예측 API 인증 정보 및 클라이언트 초기화
         credentials = ApiKeyCredentials(in_headers={"Prediction-key": prediction_key})
@@ -166,13 +162,13 @@ class AzureMemoClassifier:
 
     def classify_memo(self, cropped_image_bytes: bytes) -> float:
         """
-        크롭된 메모 이미지를 받아 분류 모델을 통해 합성(fake)일 확률을 반환합니다.
+        크롭된 메모 이미지를 받아 분류 모델을 통해 합성일 확률을 반환합니다.
 
         Args:
             cropped_image_bytes: 크롭된 메모 이미지 바이트
 
         Returns:
-            float: fake 태그일 확률 (0.0 ~ 1.0)
+            float: ai 태그일 확률 (0.0 ~ 1.0)
         """
         # 이미지 분류(Classification) 모델 호출
         results = self.predictor.classify_image(
@@ -181,13 +177,13 @@ class AzureMemoClassifier:
             image_data=cropped_image_bytes
         )
 
-        # 예측 결과 중 태그 이름이 'fake'인 것의 확률을 찾아 반환
+        # 예측 결과 중 태그 이름이 'ai'인 것의 확률을 찾아 반환
         for pred in results.predictions:
-            if pred.tag_name.strip().lower() == "fake":
+            if pred.tag_name.strip().lower() == "ai_generated":
                 return pred.probability
 
-        # fake 태그 미발견 시 분류 오류 발생
-        raise RuntimeError("분류 모델에서 fake 태그를 찾을 수 없음")
+        # ai 태그 미발견 시 분류 오류 발생
+        raise RuntimeError("분류 모델에서 ai 태그를 찾을 수 없음")
 
 # 기존 방식: OCR 환경변수에 문제 -> 모듈 전체의 초기화가 실패 -> 메모 탐지와 분류도 불가능
 @lru_cache(maxsize=1)
