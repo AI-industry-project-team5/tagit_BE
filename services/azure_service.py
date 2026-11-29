@@ -316,10 +316,16 @@ def analyze_memo(prepared, *, progress=None, min_photo_side=160, min_memo_side=3
     risk = determine_risk(probability)
 
     # Grad-CAM 결과
-    analysis["heatmapImageBytes"] = restore_heatmap(original, box, b_result["heatmap"])
+    try:
+        analysis["heatmapImageBytes"] = restore_heatmap(original, box, b_result["heatmap"])
+    except Exception:
+        logger.exception("Heatmap restoration failed")
+        analysis["heatmapImageBytes"] = None
 
     result.update(
         riskLevel=risk,
         probability=probability,
         reason=None
     )
+
+    return analysis

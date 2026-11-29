@@ -78,10 +78,10 @@ class SerpApiLensService:
         for item in items[:limit]:
             normalized.append({
                 "pageUrl": str(item.get("link") or item.get("page_url") or ""),
-                "pageTitle": str(item.get("title") or item.get("page_title") or ""),
-                "source": str(item.get("source") or ""),
+                "pageTitle": str(item.get("title") or item.get("page_title") or None),
+                "source": str(item.get("source") or None),
                 "thumbnailUrl": str(
-                    item.get("thumbnail") or item.get("thumbnail_url") or ""
+                    item.get("thumbnail") or item.get("thumbnail_url") or None
                 )
             })
         return normalized

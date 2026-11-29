@@ -21,7 +21,7 @@ MODEL_LOCK = Lock()
 
 # 임시 판정 기준: 검증 데이터로 결정한 뒤 변경
 WEIGHT_A = 0.5
-MEDIUM_THRESHOLD = 0.4
+MEDIUM_THRESHOLD = 0.14
 HIGH_THRESHOLD = 0.7
 
 RESIZE = transforms.Resize(256)
