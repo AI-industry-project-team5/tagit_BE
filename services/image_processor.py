@@ -142,7 +142,14 @@ def prepare_original(data: bytes) -> Image.Image:
     return original
 
 # OCR 및 분류용 메모 영역 추출
-def crop_memo(original: Image.Image, bounding_box: dict[str, float], padding: float = 0.15) -> Image.Image:
+def crop_memo(original, bounding_box, padding=0.15):
+    bounds = get_crop_bounds(
+        original, bounding_box, padding
+    )
+    return original.crop(bounds)
+
+# Heatmap 오버레이용 좌표 계산
+def get_crop_bounds(original, bounding_box, padding=0.15):
     left = bounding_box["left"]
     top = bounding_box["top"]
     width = bounding_box["width"]
@@ -162,8 +169,30 @@ def crop_memo(original: Image.Image, bounding_box: dict[str, float], padding: fl
     
     dx = round((x2 - x1) * padding)
     dy = round((y2 - y1) * padding)
-    return original.crop((max(0, x1 - dx), max(0, y1 - dy),
-                          min(image_width, x2 + dx), min(image_height, y2 + dy)))
+    return original.crop((max(0, x1 - dx), max(0, y1 - dy), min(image_width, x2 + dx), min(image_height, y2 + dy)))
+
+def restore_heatmap(original, bounding_box, heatmap_bytes):
+    if heatmap_bytes is None:
+        return None
+
+    x1, y1, x2, y2 = get_crop_bounds(
+        original, bounding_box, padding=0.15
+    )
+
+    with Image.open(BytesIO(heatmap_bytes)) as image:
+        heatmap = image.convert("RGBA")
+
+    heatmap = heatmap.resize(
+        (x2 - x1, y2 - y1),
+        Image.Resampling.BILINEAR
+    )
+
+    overlay = Image.new(
+        "RGBA", original.size, (0, 0, 0, 0)
+    )
+    overlay.paste(heatmap, (x1, y1))
+
+    return encode_memo(overlay)
 
 # 원본 및 탐지 이미지 JPEG 인코딩
 def encode_original(image: Image.Image) -> bytes:

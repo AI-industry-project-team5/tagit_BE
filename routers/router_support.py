@@ -88,10 +88,14 @@ def _storage():
     return service.get_container_client(required_env("AZURE_STORAGE_CONTAINER_NAME")), key
 
 
-def upload_original(blob_name: str, data: bytes, content_type: str = "image/jpeg",) -> None:
+def upload_original(blob_name: str, data: bytes, *, content_type: str = "image/jpeg") -> None:
     container, _ = _storage()
     container.get_blob_client(blob_name).upload_blob(
-        data, overwrite=False, content_settings=ContentSettings(content_type=content_type),
+        data,
+        overwrite=False,
+        content_settings=ContentSettings(
+            content_type=content_type
+        ),
     )
 
 

@@ -10,7 +10,8 @@ from azure.ai.vision.imageanalysis import ImageAnalysisClient
 from azure.ai.vision.imageanalysis.models import DetectedTextWord
 from azure.core.credentials import AzureKeyCredential
 
-from .image_processor import crop_memo, encode_memo, low_quality
+from .image_processor import crop_memo, encode_memo, low_quality, restore_heatmap
+from .classifier import (predict, calculate_probability, determine_risk,)
 
 load_dotenv()
 
@@ -256,7 +257,7 @@ def analyze_memo(prepared, *, progress=None, min_photo_side=160, min_memo_side=3
 
     analysis = {"status": "COMPLETED", "metadata": metadata, "boundingBox": None,
                 "ocrText": None, "ocrStatus": "SKIPPED", "probability": scores,
-                "croppedImageBytes": None, "result": result}
+                "croppedImageBytes": None, "heatmapImageBytes": None, "result": result}
 
     # 전체 사진 품질 검사
     if low_quality(original, min_photo_side, min_edge_variance):
@@ -296,14 +297,29 @@ def analyze_memo(prepared, *, progress=None, min_photo_side=160, min_memo_side=3
         analysis["ocrText"] = text or None
         analysis["ocrStatus"] = "COMPLETED" if text else "NO_TEXT"
 
-    # Custom Vision 분류
     if progress:
         progress("CLASSIFICATION")
 
-    probability = get_memo_classifier().classify_memo(memo_bytes)
-    scores["classification"] = probability
+    # A: Custom Vision
+    a_score = get_memo_classifier().classify_memo(memo_bytes)
 
-    risk = "HIGH" if probability >= 0.7 else "MEDIUM" if probability >= 0.4 else "LOW"
-    result.update(riskLevel=risk, probability=probability, reason=None)
+    # B: PyTorch
+    b_result = predict(memo_bytes)
+    b_score = b_result["ai_score"]
 
-    return analysis
+    # 개별 점수 저장
+    scores["classification"] = a_score
+    scores["pytorch"] = b_score
+
+    # 최종 종합 점수
+    probability = calculate_probability(a_score, b_score)
+    risk = determine_risk(probability)
+
+    # Grad-CAM 결과
+    analysis["heatmapImageBytes"] = restore_heatmap(original, box, b_result["heatmap"])
+
+    result.update(
+        riskLevel=risk,
+        probability=probability,
+        reason=None
+    )
