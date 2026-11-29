@@ -35,6 +35,10 @@ NORMALIZE = transforms.Compose([
 @lru_cache(maxsize=1)
 def _load_model() -> nn.Module:
     path = Path(os.getenv("PYTORCH_MODEL_PATH") or MODEL_PATH)
+    if not path.is_absolute():
+        path = Path(__file__).resolve().parents[1] / path
+    if not path.is_file():
+        raise FileNotFoundError(f"모델 파일을 찾을 수 없음: {path}")
     model = resnet18(weights=None)
     model.fc = nn.Linear(512, 2)
     state = torch.load(path, map_location="cpu", weights_only=True)
