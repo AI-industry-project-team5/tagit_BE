@@ -7,6 +7,7 @@ from dotenv import load_dotenv
 from azure.cognitiveservices.vision.customvision.prediction import CustomVisionPredictionClient
 from msrest.authentication import ApiKeyCredentials
 from azure.ai.vision.imageanalysis import ImageAnalysisClient
+from azure.ai.vision.imageanalysis.models import DetectedTextWord
 from azure.core.credentials import AzureKeyCredential
 
 from .image_processor import crop_memo, encode_memo, low_quality
@@ -103,7 +104,7 @@ class AzureMemoDetector:
 class AzureOcrService:
     """Azure AI Vision Image Analysis 동기식 OCR 클래스"""
     
-    def __init__(self):
+    def __init__(self, min_confidence: float = 0.5, min_height_ratio: float = 0.3):
         # .env에 정의된 OCR 전용 환경변수(엔드포인트 및 구독 키) 로드
         endpoint = os.getenv("AZURE_OCR_ENDPOINT")
         ocr_key = os.getenv("AZURE_OCR_KEY")
@@ -116,6 +117,17 @@ class AzureOcrService:
             endpoint=endpoint,
             credential=AzureKeyCredential(ocr_key)
         )
+        # 신뢰도 및 높이 필터링 임계값 설정
+        self.min_confidence = min_confidence
+        self.min_height_ratio = min_height_ratio
+        
+    @staticmethod
+    def _get_word_height(word: DetectedTextWord) -> float:
+        """단어의 bounding_polygon으로부터 높이(y축 범위)를 계산합니다."""
+        if not word.bounding_polygon:
+            return 0.0
+        ys = [point.y for point in word.bounding_polygon]
+        return float(max(ys) - min(ys))
 
     def extract_text(self, cropped_image_bytes: bytes) -> str:
         """
@@ -133,13 +145,43 @@ class AzureOcrService:
             visual_features=["Read"]
         )
 
+        # OCR 결과나 블록이 없으면 빈 문자열 반환
+        if not (result.read and result.read.blocks):
+            return ""
+
+        # 전체 감지된 단어를 수집하여 평균 높이 계산
+        all_words = [
+            word
+            for block in result.read.blocks
+            for line in block.lines
+            for word in line.words
+        ]
+
+        if not all_words:
+            return ""
+
+        heights = [self._get_word_height(w) for w in all_words]
+        avg_height = sum(heights) / len(heights)
+        height_threshold = avg_height * self.min_height_ratio
+
         extracted_text_lines = []
-        
-        # 분석 결과에서 텍스트 블록과 라인을 순회하며 텍스트 수집
-        if result.read and result.read.blocks:
-            for block in result.read.blocks:
-                for line in block.lines:
-                    extracted_text_lines.append(line.text)
+
+        # 분석 결과에서 텍스트 블록, 라인, 단어를 순회하며 조건에 맞는 단어만 수집
+        for block in result.read.blocks:
+            for line in block.lines:
+                valid_words = []
+                for word in line.words:
+                    word_height = self._get_word_height(word)
+                    is_low_confidence = word.confidence < self.min_confidence
+                    is_too_small = word_height < height_threshold
+
+                    # 신뢰도가 기준 미만이거나 높이가 평균의 일정 비율 미만이면 제외
+                    if not (is_low_confidence or is_too_small):
+                        valid_words.append(word.text)
+
+                # 유효한 단어가 남아 있는 라인만 공백으로 합쳐 추가
+                if valid_words:
+                    extracted_text_lines.append(" ".join(valid_words))
 
         # 추출된 줄 바꿈 단위의 텍스트들을 하나의 문자열로 결합하여 반환
         return "\n".join(extracted_text_lines)
