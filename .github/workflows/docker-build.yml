@@ -22,7 +22,7 @@ jobs:
         run: |
           mkdir -p models
           curl -fSL "$MODEL_PT_URL" -o models/tagit_b_best.pt
-          ls -lh models/model.pt
+          ls -lh models/tagit_b_best.pt
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
