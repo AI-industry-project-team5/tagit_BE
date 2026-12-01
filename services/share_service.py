@@ -135,6 +135,7 @@ def get_share(job_id: UUID, db: Connection, make_read_url: Callable,) -> dict:
         "success": True,
         "data": {
             "completedAt": completed_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "expiresAt": job["share_expires_at"].astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "originalImageUrl": original_url,
 
             "metadata": {
@@ -187,14 +188,19 @@ def get_search_share(job_id: UUID, db: Connection, make_read_url: Callable) -> d
                 AND share_expires_at IS NOT NULL
         """, (job_id,))
         row = cursor.fetchone()
+
     if row is None:
         raise ShareError(404, "DATA_NOT_FOUND", "공유 링크를 찾을 수 없습니다.")
+    
     expires_at = row["share_expires_at"]
     _check_expiry(expires_at)
+    
     result = row["search_result"] or {}
     data = result.get("data", result)
+
     return {"success": True, "data": {
         "completedAt": row["completed_at"].astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "expiresAt": expires_at.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "imageUrl": make_read_url(row["original_blob_name"], expires_at=expires_at),
         "exactMatchesCount": row["exact_images_count"],
         "visualMatchesCount": row["similar_images_count"],
