@@ -251,7 +251,7 @@ def _response(job):
     return {'success': True, 'step': step, 'status': status, 'message': message, 'data': {
         'completedAt': iso_utc(job['completed_at']),
         'originalImageUrl': make_read_url(job['original_blob_name']),
-        'metadata': {'device': metadata.get('device'), 'capturedAt': metadata.get('capturedAt'),
+        'metadata': {'device': metadata.get('device'), 'software': metadata.get('software'), 'capturedAt': metadata.get('capturedAt'),
                      'editStatus': normalize_edit(job['edit_status'])},
         'boundingBox': None if hold else detail.get('boundingBox'),
         'ocrText': None if hold else detail.get('ocr_text', detail.get('ocrText')),
