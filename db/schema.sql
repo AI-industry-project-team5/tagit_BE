@@ -45,6 +45,7 @@ CREATE TABLE search_jobs (
     current_step         VARCHAR(30),
 
     original_blob_name   VARCHAR(255) NOT NULL,
+    image_hash VARCHAR(64),
     
     exact_images_count    INT NOT NULL DEFAULT 0,
     similar_images_count  INT NOT NULL DEFAULT 0,
@@ -53,4 +54,8 @@ CREATE TABLE search_jobs (
 
     created_at           TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     completed_at         TIMESTAMPTZ
+
+CREATE INDEX IF NOT EXISTS idx_search_jobs_image_hash
+ON search_jobs (image_hash, completed_at DESC)
+WHERE status = 'COMPLETED';
 );
