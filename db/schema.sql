@@ -8,6 +8,7 @@ CREATE TABLE analysis_jobs (
     current_step        VARCHAR(30),
 
     original_blob_name  VARCHAR(255) NOT NULL,
+    image_hash          VARCHAR(64),
     cropped_blob_name   VARCHAR(255),
     heatmap_blob_name   VARCHAR(255),
     
