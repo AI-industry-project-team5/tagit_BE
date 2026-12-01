@@ -58,7 +58,7 @@ def _create_search_job(job_id: UUID, blob_name: str, image_hash: str,):
             """
             INSERT INTO search_jobs
                 (job_id, status, current_step, original_blob_name, image_hash, search_result)
-            VALUES (%s, 'IN_PROGRESS', 'FETCH', %s, %s)
+            VALUES (%s, 'IN_PROGRESS', 'FETCH', %s, %s, %s)
             """,
             (
                 job_id,
