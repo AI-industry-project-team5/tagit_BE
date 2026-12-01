@@ -1,6 +1,8 @@
 import asyncio
 import json
 import logging
+import hashlib
+
 from io import BytesIO
 from uuid import UUID
 
@@ -49,22 +51,40 @@ ERROR_MESSAGES = {
 # DB 상태 관리 헬퍼 (search_jobs 테이블 CRUD)
 # ==============================================================================
 
-def _create_search_job(job_id: UUID, blob_name: str):
+def _create_search_job(job_id: UUID, blob_name: str, image_hash: str,):
     """신규 검색 작업을 IN_PROGRESS 상태로 DB에 등록한다."""
     with open_db() as db:
         db.execute(
             """
             INSERT INTO search_jobs
-                (job_id, status, current_step, original_blob_name, search_result)
-            VALUES (%s, 'IN_PROGRESS', 'FETCH', %s, %s)
+                (job_id, status, current_step, original_blob_name, image_hash, search_result)
+            VALUES (%s, 'IN_PROGRESS', 'FETCH', %s, %s, %s)
             """,
             (
                 job_id,
                 blob_name,
+                image_hash,
                 Jsonb({"exactImages": [], "similarImages": []}),
             ),
         )
 
+def _get_cached_search(image_hash: str):
+    with open_db() as db:
+        return db.execute(
+            """
+            SELECT job_id,
+                   exact_images_count,
+                   similar_images_count,
+                   search_result
+            FROM search_jobs
+            WHERE image_hash = %s
+              AND status = 'COMPLETED'
+              AND search_result IS NOT NULL
+            ORDER BY completed_at DESC
+            LIMIT 1
+            """,
+            (image_hash,),
+        ).fetchone()
 
 def _get_search_job(job_id: UUID):
     """job_id 기준으로 search_jobs 레코드 1건을 조회한다."""
@@ -143,7 +163,7 @@ def _fail(job_id: UUID, step: str, code: str, message: str):
 # 백그라운드 검색 실행 및 응답 포맷터
 # ==============================================================================
 
-def _run_search(job_id: UUID, blob_name: str):
+def _run_search(job_id: UUID, blob_name: str, image_hash: str,):
     """업로드된 이미지 URL로 Google Lens 검색을 수행하고 DB 상태를 갱신한다."""
     current_step = "FETCH"
 
@@ -156,6 +176,26 @@ def _run_search(job_id: UUID, blob_name: str):
         _progress(job_id, current_step)
 
     try:
+        cached = _get_cached_search(image_hash)
+
+        if cached is not None:
+            detail = cached["search_result"]
+
+            result = {
+                "status": "COMPLETED",
+                "exactMatchesCount": cached["exact_images_count"],
+                "visualMatchesCount": cached["similar_images_count"],
+                "exactMatches": detail.get("exactImages", []),
+                "visualMatches": detail.get("similarImages", []),
+            }
+
+            _complete(job_id, result, "SELECTION")
+
+            logger.info("Search cache HIT: job = %s, source = %s", job_id, cached["job_id"],)
+
+            return
+        logger.info("Search cache MISS: job = %s", job_id)
+
         sas_url = make_read_url(blob_name)
         result = analyze_lens_matches(sas_url=sas_url, progress=progress)
 
@@ -260,6 +300,8 @@ async def create_search(
             return encode_original(original)
 
         upright_jpeg = await run_in_threadpool(validate_and_encode)
+
+        image_hash = hashlib.sha256(upright_jpeg).hexdigest()
     except ImageInputError as exc:
         code = "IMAGE_SIZE_EXCEEDED" if exc.status_code == 413 else exc.code
         return error_response(exc.status_code, code, str(exc))
@@ -274,7 +316,7 @@ async def create_search(
         blob_name = f"search/{job_id}/original.jpg"
         await run_in_threadpool(upload_original, blob_name, upright_jpeg)
         try:
-            await run_in_threadpool(_create_search_job, job_id, blob_name)
+            await run_in_threadpool(_create_search_job, job_id, blob_name, image_hash)
         except Exception:
             try:
                 await run_in_threadpool(delete_original, blob_name)
@@ -285,7 +327,7 @@ async def create_search(
         logger.exception("Search job creation failed")
         return internal_error()
 
-    background_tasks.add_task(_run_search, job_id, blob_name)
+    background_tasks.add_task(_run_search, job_id, blob_name, image_hash)
     return {
         "success": True,
         "message": "이미지 검색 작업이 등록되었습니다.",

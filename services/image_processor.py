@@ -169,7 +169,13 @@ def get_crop_bounds(original, bounding_box, padding=0.15):
     
     dx = round((x2 - x1) * padding)
     dy = round((y2 - y1) * padding)
-    return original.crop((max(0, x1 - dx), max(0, y1 - dy), min(image_width, x2 + dx), min(image_height, y2 + dy)))
+    #크롭된 PIL Image 객체 대신 픽셀 좌표 튜플을 반환하도록 수정
+    return (
+        max(0, x1 - dx),
+        max(0, y1 - dy),
+        min(image_width, x2 + dx),
+        min(image_height, y2 + dy),
+    )
 
 def restore_heatmap(original, bounding_box, heatmap_bytes):
     if heatmap_bytes is None:
